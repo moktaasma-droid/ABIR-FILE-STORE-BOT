@@ -2,15 +2,15 @@
 """
 ╔═══════════════════════════════════════════════════════════════════╗
 ║   PREMIUM FILE STORE BOT  (একটাই ফাইল: main.py)                   ║
-║   Pyrogram(pyrofork) + SQLite + Gemini AI                          ║
+║   aiogram 3 + SQLite + Gemini AI (API_ID / API_HASH ছাড়াই চলবে)   ║
 ╚═══════════════════════════════════════════════════════════════════╝
 
 চালানোর নিয়ম:
   1) pip install -r requirements.txt
-  2) নিচের CONFIG অংশে (অথবা .env ফাইলে / হোস্টের Environment Variables-এ) তথ্য বসান
+  2) .env ফাইলে (অথবা নিচের CONFIG-এ) BOT_TOKEN ও অন্যান্য তথ্য বসান
   3) python main.py
 
-Python 3.10 – 3.12 ব্যবহার করুন।
+Python 3.10 – 3.13 ব্যবহার করুন।
 """
 import os, re, html, json, time, random, string, asyncio, sqlite3, logging
 from collections import defaultdict, deque
@@ -22,14 +22,14 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Pyrogram import-এর আগেই event loop তৈরি (Python 3.12+ এ সমস্যা এড়াতে)
-loop = asyncio.new_event_loop()
-asyncio.set_event_loop(loop)
-
-from pyrogram import Client, filters, idle, enums, StopPropagation
-from pyrogram.errors import (FloodWait, UserNotParticipant, UserIsBlocked,
-                             InputUserDeactivated, PeerIdInvalid)
-from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode, ChatType, ChatMemberStatus, ChatAction
+from aiogram.exceptions import (TelegramRetryAfter, TelegramForbiddenError,
+                                TelegramBadRequest)
+from aiogram.filters import Command
+from aiogram.types import (Message, CallbackQuery, ChatJoinRequest,
+                           InlineKeyboardMarkup, InlineKeyboardButton)
 
 try:
     from google import genai
@@ -40,12 +40,10 @@ except Exception:  # google-genai ইনস্টল না থাকলে AI �
 
 # ╔══════════════════════ CONFIG — এখানে বসান ══════════════════════╗
 # সবচেয়ে নিরাপদ: .env ফাইলে বা হোস্টিং-এর Environment Variables-এ রাখুন।
-API_ID = int(os.getenv("API_ID", "0") or 0)             # my.telegram.org থেকে
-API_HASH = os.getenv("API_HASH", "")                    # my.telegram.org থেকে
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9175903070:AAEr32_DFeqLswVMZwFZ2Bc1daK5VgmuCTY")                  # @BotFather থেকে
-OWNER_ID = int(os.getenv("OWNER_ID", "8761913984") or 0)         # আপনার Telegram numeric ID (@userinfobot থেকে)
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")                  # @BotFather থেকে
+OWNER_ID = int(os.getenv("OWNER_ID", "8761913984") or 0)  # আপনার Telegram numeric ID (@userinfobot থেকে)
 OWNER_PASSCODE = os.getenv("OWNER_PASSCODE", "")        # OWNER_ID না দিলে বটে /claim <passcode> দিয়ে owner হওয়া যাবে
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "AQ.Ab8RN6Ijq6BnRIOzEpCG0lNEngNFV3oAI1se8N1KWhaMZnAvEg")        # Google AI Studio থেকে
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")        # Google AI Studio থেকে
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 TIMEZONE = os.getenv("TIMEZONE", "Asia/Dhaka")
 DB_PATH = os.getenv("DB_PATH", "bot_data.db")
@@ -200,11 +198,11 @@ def kb(rows):
         r = []
         for t, d in row:
             if d.startswith(("http://", "https://", "tg://")):
-                r.append(InlineKeyboardButton(t, url=d))
+                r.append(InlineKeyboardButton(text=t, url=d))
             else:
-                r.append(InlineKeyboardButton(t, callback_data=d))
+                r.append(InlineKeyboardButton(text=t, callback_data=d))
         out.append(r)
-    return InlineKeyboardMarkup(out)
+    return InlineKeyboardMarkup(inline_keyboard=out)
 
 
 def md2html(t):
@@ -215,33 +213,40 @@ def md2html(t):
     return t
 
 
-async def send_long(m, text):
+def cmd_parts(m: Message):
+    parts = (m.text or "").split()
+    if parts and parts[0].startswith("/"):
+        parts[0] = parts[0].lstrip("/").split("@")[0].lower()
+    return parts
+
+
+async def send_long(m: Message, text: str):
     for i in range(0, len(text), 3900):
         chunk = text[i:i + 3900]
         try:
-            await m.reply(chunk)
+            await m.answer(chunk)
         except Exception:
             plain = html.unescape(re.sub(r"<[^>]+>", "", chunk))
-            await m.reply(plain, parse_mode=enums.ParseMode.DISABLED)
+            await m.answer(plain, parse_mode=None)
 
 
 async def retry(fn, *a, **k):
     for _ in range(3):
         try:
             return await fn(*a, **k)
-        except FloodWait as e:
-            await asyncio.sleep(int(e.value) + 1)
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(int(e.retry_after) + 1)
         except Exception as e:
             log.debug("retry-skip %s: %s", getattr(fn, "__name__", fn), e)
             return None
     return None
 
 
-async def edit(cb, text, rows=None):
+async def edit(cb: CallbackQuery, text: str, rows=None):
     try:
         await cb.message.edit_text(text, reply_markup=kb(rows) if rows else None)
     except Exception as e:
-        if "MESSAGE_NOT_MODIFIED" not in str(e):
+        if "message is not modified" not in str(e).lower():
             log.debug("edit fail: %s", e)
 
 
@@ -406,12 +411,12 @@ def redeem(uid, code):
     return f"🎉 সফল! আপনি <b>{c['days']} দিনের</b> প্রিমিয়াম পেয়েছেন।"
 
 
-# ───────────────────────── CLIENT ─────────────────────────
-if not (API_ID and API_HASH and BOT_TOKEN):
-    raise SystemExit("❌ API_ID, API_HASH, BOT_TOKEN সেট করা নেই! main.py-এর CONFIG অংশ বা .env দেখুন।")
+# ───────────────────────── BOT & STATE ─────────────────────────
+if not BOT_TOKEN:
+    raise SystemExit("❌ BOT_TOKEN সেট করা নেই! .env ফাইলে বা main.py-এর CONFIG অংশে BOT_TOKEN বসান।")
 
-app = Client("filestore_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN,
-             parse_mode=enums.ParseMode.HTML)
+bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+dp = Dispatcher()
 ME = None
 STATE = {}      # uid -> {"act": ..., ...}   (প্যানেলের ইনপুট ধাপ)
 BATCH = {}      # uid -> [items]
@@ -422,7 +427,7 @@ gclient = genai.Client(api_key=GEMINI_API_KEY) if (genai and GEMINI_API_KEY) els
 
 
 # ───────────────────────── GUARD (ban / spam) ─────────────────────────
-async def punish(c, m, reason):
+async def punish(m: Message, reason: str):
     uid = m.from_user.id
     limit = max(Si("warn_limit"), 1)
     mins = Si("ban_minutes")
@@ -430,68 +435,73 @@ async def punish(c, m, reason):
     w = q1("SELECT warns FROM users WHERE id=?", (uid,))["warns"]
     if w >= limit:
         do_ban(uid, mins, reason)
-        await m.reply(f"🚫 {esc(reason)}\nবারবার নিয়ম ভাঙায় আপনাকে <b>{fmt_dur(mins)}</b> ব্যান করা হয়েছে।")
+        await m.answer(f"🚫 {esc(reason)}\nবারবার নিয়ম ভাঙায় আপনাকে <b>{fmt_dur(mins)}</b> ব্যান করা হয়েছে।")
     else:
-        await m.reply(f"⚠️ <b>সতর্কতা {w}/{limit}</b>: {esc(reason)}\n{limit} বার হলে ব্যান করা হবে।")
+        await m.answer(f"⚠️ <b>সতর্কতা {w}/{limit}</b>: {esc(reason)}\n{limit} বার হলে ব্যান করা হবে।")
 
 
-@app.on_message(filters.private, group=-1)
-async def guard(c, m):
-    if not m.from_user:
-        return
+@dp.message.outer_middleware()
+async def guard_msg(handler, m: Message, data: dict):
+    if not m.from_user or m.chat.type != ChatType.PRIVATE:
+        return await handler(m, data)
     uid = m.from_user.id
     touch_user(m.from_user)
     if is_owner(uid):
-        return
+        return await handler(m, data)
     left = ban_left(uid)
     if left is not None:
         txt = "🚫 আপনি স্থায়ীভাবে ব্যান।" if left == -1 else f"🚫 আপনি ব্যান আছেন। আর {max(left // 60, 1)} মিনিট অপেক্ষা করুন।"
-        await m.reply(txt)
-        raise StopPropagation
-    if is_admin(uid) or not module_on("antispam"):
+        await m.answer(txt)
         return
-    t = time.time()
-    FLOOD[uid].append(t)
-    lim = Si("flood_msgs")
-    if lim > 0 and len([x for x in FLOOD[uid] if t - x < 5]) > lim:
-        FLOOD[uid].clear()
-        await punish(c, m, "ফ্লাড/স্প্যাম (খুব দ্রুত মেসেজ)")
-        raise StopPropagation
-    words = [w.strip().lower() for w in S("bad_words").split(",") if w.strip()]
-    txt = (m.text or m.caption or "").lower()
-    if words and txt and any(w in txt for w in words):
-        await punish(c, m, "নিষিদ্ধ শব্দ/কনটেন্ট ব্যবহার")
-        raise StopPropagation
+    if not is_admin(uid) and module_on("antispam"):
+        t = time.time()
+        FLOOD[uid].append(t)
+        lim = Si("flood_msgs")
+        if lim > 0 and len([x for x in FLOOD[uid] if t - x < 5]) > lim:
+            FLOOD[uid].clear()
+            await punish(m, "ফ্লাড/স্প্যাম (খুব দ্রুত মেসেজ)")
+            return
+        words = [w.strip().lower() for w in S("bad_words").split(",") if w.strip()]
+        txt = (m.text or m.caption or "").lower()
+        if words and txt and any(w in txt for w in words):
+            await punish(m, "নিষিদ্ধ শব্দ/কনটেন্ট ব্যবহার")
+            return
+    return await handler(m, data)
 
 
-@app.on_callback_query(group=-1)
-async def cb_guard(c, cb):
+@dp.callback_query.outer_middleware()
+async def guard_cb(handler, cb: CallbackQuery, data: dict):
     uid = cb.from_user.id
     touch_user(cb.from_user)
     if not is_owner(uid) and ban_left(uid) is not None:
         await cb.answer("🚫 আপনি ব্যান আছেন।", show_alert=True)
-        raise StopPropagation
+        return
+    return await handler(cb, data)
 
 
 # ───────────────────────── FORCE-SUB / SHORTLINK / DELIVERY ─────────────────────────
-async def is_member(c, chat_id, uid):
+async def is_member(chat_id, uid):
     try:
-        mem = await c.get_chat_member(chat_id, uid)
-        return mem.status not in (enums.ChatMemberStatus.LEFT, enums.ChatMemberStatus.BANNED)
-    except UserNotParticipant:
-        return False
-    except Exception:
+        mem = await bot.get_chat_member(chat_id, uid)
+        if mem.status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED):
+            return False
+        if mem.status == ChatMemberStatus.RESTRICTED and not getattr(mem, "is_member", True):
+            return False
+        return True
+    except TelegramBadRequest:
         return True  # বট অ্যাডমিন না/এরর হলে ইউজারকে আটকাবো না
+    except Exception:
+        return True
 
 
-async def missing_channels(c, uid, added_by):
+async def missing_channels(uid, added_by):
     if is_admin(uid):
         return []
     rows = qa("SELECT * FROM channels WHERE is_force=1 AND is_active=1 AND (admin_id=? OR admin_id=?)",
               (owner_id(), added_by))
     miss = []
     for ch in rows:
-        ok = await is_member(c, ch["chat_id"], uid)
+        ok = await is_member(ch["chat_id"], uid)
         if not ok and q1("SELECT 1 FROM join_requests WHERE chat_id=? AND user_id=?", (ch["chat_id"], uid)):
             ok = True
         if not ok:
@@ -519,16 +529,16 @@ async def shorten(url):
         return None
 
 
-async def gate(c, uid, chat_id, code, check_short=True):
+async def gate(uid, chat_id, code, check_short=True):
     f = q1("SELECT * FROM files WHERE code=?", (code,))
     if not f:
-        return await c.send_message(chat_id, "❌ ফাইলটি পাওয়া যায়নি বা ডিলিট করা হয়েছে।")
-    miss = await missing_channels(c, uid, f["added_by"])
+        return await bot.send_message(chat_id, "❌ ফাইলটি পাওয়া যায়নি বা ডিলিট করা হয়েছে।")
+    miss = await missing_channels(uid, f["added_by"])
     if miss:
         rows = [[("📢 " + ch["title"][:32], ch["link"])] for ch in miss if ch["link"]]
         rows.append([("🔄 জয়েন করেছি — আবার চেষ্টা", f"try:{code}")])
-        return await c.send_message(chat_id, "⚠️ <b>ফাইল পেতে নিচের চ্যানেলগুলোতে জয়েন করুন</b>, তারপর বাটন চাপুন:",
-                                    reply_markup=kb(rows))
+        return await bot.send_message(chat_id, "⚠️ <b>ফাইল পেতে নিচের চ্যানেলগুলোতে জয়েন করুন</b>, তারপর বাটন চাপুন:",
+                                      reply_markup=kb(rows))
     if (check_short and module_on("shortener") and S("shortener_url") and S("shortener_key")
             and not is_premium(uid)):
         vu = q1("SELECT verified_until FROM users WHERE id=?", (uid,))
@@ -537,33 +547,55 @@ async def gate(c, uid, chat_id, code, check_short=True):
             ex("INSERT INTO verify_tokens(token,user_id,code,created) VALUES(?,?,?,?)", (tok, uid, code, now()))
             short = await shorten(f"https://t.me/{ME.username}?start=v_{tok}")
             if short:
-                return await c.send_message(
+                return await bot.send_message(
                     chat_id,
                     "🔗 <b>ফাইল পেতে একবার লিংকটি ওপেন করে ভেরিফাই করুন</b>\n"
                     f"✅ ভেরিফাই করলে পরবর্তী {Si('verify_hours')} ঘণ্টা সরাসরি ফাইল পাবেন।\n"
                     "💎 প্রিমিয়াম ইউজারদের ভেরিফাই লাগে না।",
                     reply_markup=kb([[("🔗 ভেরিফাই লিংক", short)]]))
-    await deliver(c, uid, chat_id, code)
+    await deliver(uid, chat_id, code)
 
 
-async def verify_token(c, m, tok):
+async def verify_token(m: Message, tok: str):
     uid = m.from_user.id
     r = q1("SELECT * FROM verify_tokens WHERE token=?", (tok,))
     if not r or r["user_id"] != uid or now() - r["created"] > 1800:
-        return await m.reply("❌ লিংকটি অবৈধ বা মেয়াদোত্তীর্ণ। ফাইলের লিংকে আবার ক্লিক করুন।")
+        return await m.answer("❌ লিংকটি অবৈধ বা মেয়াদোত্তীর্ণ। ফাইলের লিংকে আবার ক্লিক করুন।")
     if now() - r["created"] < Si("verify_min_sec"):
         ex("DELETE FROM verify_tokens WHERE token=?", (tok,))
-        return await m.reply("🚫 খুব দ্রুত ভেরিফাই — বাইপাস শনাক্ত হয়েছে! ফাইলের লিংকে আবার ক্লিক করে শর্টলিংক সম্পূর্ণ করুন।")
+        return await m.answer("🚫 খুব দ্রুত ভেরিফাই — বাইপাস শনাক্ত হয়েছে! ফাইলের লিংকে আবার ক্লিক করে শর্টলিংক সম্পূর্ণ করুন।")
     ex("DELETE FROM verify_tokens WHERE token=?", (tok,))
     ex("UPDATE users SET verified_until=? WHERE id=?", (now() + Si("verify_hours") * 3600, uid))
-    await m.reply("✅ ভেরিফাই সম্পন্ন!")
-    await gate(c, uid, m.chat.id, r["code"], check_short=False)
+    await m.answer("✅ ভেরিফাই সম্পন্ন!")
+    await gate(uid, m.chat.id, r["code"], check_short=False)
 
 
-async def deliver(c, uid, chat_id, code):
+async def send_cached(chat_id: int, it, cap: str, protect: bool):
+    ft, fid = it["ftype"], it["file_id"]
+    c = cap[:1024] if cap else None
+    if ft == "document":
+        return await bot.send_document(chat_id, fid, caption=c, protect_content=protect)
+    if ft == "video":
+        return await bot.send_video(chat_id, fid, caption=c, protect_content=protect)
+    if ft == "audio":
+        return await bot.send_audio(chat_id, fid, caption=c, protect_content=protect)
+    if ft == "photo":
+        return await bot.send_photo(chat_id, fid, caption=c, protect_content=protect)
+    if ft == "animation":
+        return await bot.send_animation(chat_id, fid, caption=c, protect_content=protect)
+    if ft == "voice":
+        return await bot.send_voice(chat_id, fid, caption=c, protect_content=protect)
+    if ft == "video_note":
+        return await bot.send_video_note(chat_id, fid, protect_content=protect)
+    if ft == "sticker":
+        return await bot.send_sticker(chat_id, fid, protect_content=protect)
+    return await bot.send_document(chat_id, fid, caption=c, protect_content=protect)
+
+
+async def deliver(uid, chat_id, code):
     items = qa("SELECT * FROM items WHERE code=? ORDER BY id", (code,))
     if not items:
-        return await c.send_message(chat_id, "❌ ফাইল পাওয়া যায়নি।")
+        return await bot.send_message(chat_id, "❌ ফাইল পাওয়া যায়নি।")
     protect = S("protect") == "1"
     footer = S("footer")
     dsec = Si("delete_sec") if module_on("autodelete") else 0
@@ -572,12 +604,12 @@ async def deliver(c, uid, chat_id, code):
         cap = it["caption"] or ""
         if footer:
             cap = (cap + "\n\n" + footer).strip()
-        msg = await retry(c.send_cached_media, chat_id, it["file_id"], caption=cap[:1024], protect_content=protect)
+        msg = await retry(send_cached, chat_id, it, cap, protect)
         if msg:
-            ids.append(msg.id)
+            ids.append(msg.message_id)
         await asyncio.sleep(0.15)
     if not ids:
-        return await c.send_message(chat_id, "❌ ফাইল পাঠানো যায়নি। পরে চেষ্টা করুন।")
+        return await bot.send_message(chat_id, "❌ ফাইল পাঠানো যায়নি। পরে চেষ্টা করুন।")
     ex("UPDATE files SET downloads=downloads+1 WHERE code=?", (code,))
     today = local_now().strftime("%Y-%m-%d")
     ex("INSERT INTO dl_log(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1", (today,))
@@ -585,17 +617,17 @@ async def deliver(c, uid, chat_id, code):
         for i in ids:
             ex("INSERT INTO deliveries(chat_id,msg_id,delete_at,kind,code) VALUES(?,?,?,?,?)",
                (chat_id, i, now() + dsec, "file", code))
-        note = await retry(c.send_message, chat_id,
+        note = await retry(bot.send_message, chat_id,
                            f"⏳ <b>ফাইলগুলো {dsec // 60 if dsec >= 60 else dsec} "
                            f"{'মিনিট' if dsec >= 60 else 'সেকেন্ড'} পর অটো-ডিলিট হবে।</b>\n"
                            "এখনই ফরওয়ার্ড করুন বা সেভ করে রাখুন।")
         if note:
             ex("INSERT INTO deliveries(chat_id,msg_id,delete_at,kind,code) VALUES(?,?,?,?,?)",
-               (chat_id, note.id, now() + dsec, "notice", code))
+               (chat_id, note.message_id, now() + dsec, "notice", code))
 
 
 # ───────────────────────── BACKGROUND LOOPS ─────────────────────────
-async def delete_loop(c):
+async def delete_loop():
     while True:
         try:
             rows = qa("SELECT * FROM deliveries WHERE delete_at<=?", (now(),))
@@ -605,11 +637,12 @@ async def delete_loop(c):
                     by_chat[r["chat_id"]].append(r["msg_id"])
             for chat, ids in by_chat.items():
                 for i in range(0, len(ids), 90):
-                    await retry(c.delete_messages, chat, ids[i:i + 90])
+                    await retry(bot.delete_messages, chat, ids[i:i + 90])
             for r in rows:
                 if r["kind"] == "notice":
-                    await retry(c.edit_message_text, r["chat_id"], r["msg_id"],
+                    await retry(bot.edit_message_text,
                                 "⏰ <b>মেয়াদ শেষ — ফাইলগুলো ডিলিট হয়ে গেছে।</b>\nআবার পেতে নিচের বাটন চাপুন।",
+                                chat_id=r["chat_id"], message_id=r["msg_id"],
                                 reply_markup=kb([[("🔁 আবার নিন", flink(r["code"]))]]))
             if rows:
                 ex("DELETE FROM deliveries WHERE id IN (%s)" % ",".join(str(r["id"]) for r in rows))
@@ -640,7 +673,7 @@ def cleanup():
     log.info("🧹 cleanup done")
 
 
-async def run_schedule(c, s):
+async def run_schedule(s):
     ch = q1("SELECT * FROM channels WHERE id=?", (s["ch_row"],))
     today = local_now().strftime("%Y-%m-%d")
     if not ch or not ch["is_active"] or not ch["is_post"]:
@@ -652,9 +685,9 @@ async def run_schedule(c, s):
         markup = kb([[("📥 ফাইল নিন", flink(s["code"]))]])
     err = None
     try:
-        await c.copy_message(ch["chat_id"], s["src_chat"], s["src_msg"], reply_markup=markup)
-    except FloodWait as e:
-        await asyncio.sleep(int(e.value) + 1)
+        await bot.copy_message(ch["chat_id"], s["src_chat"], s["src_msg"], reply_markup=markup)
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(int(e.retry_after) + 1)
         return
     except Exception as e:
         err = str(e)
@@ -663,11 +696,11 @@ async def run_schedule(c, s):
     else:
         ex("DELETE FROM schedules WHERE id=?", (s["id"],))
     if err:
-        await retry(c.send_message, s["admin_id"],
+        await retry(bot.send_message, s["admin_id"],
                     f"⚠️ অটো-পোস্ট ব্যর্থ ({esc(ch['title'])} • {s['hhmm']}): {esc(err[:200])}")
 
 
-async def scheduler_loop(c):
+async def scheduler_loop():
     last_clean = ""
     while True:
         try:
@@ -675,7 +708,7 @@ async def scheduler_loop(c):
             today, hm = ln.strftime("%Y-%m-%d"), ln.strftime("%H:%M")
             if module_on("autopost"):
                 for s in qa("SELECT * FROM schedules WHERE enabled=1 AND hhmm=? AND last_run<>?", (hm, today)):
-                    await run_schedule(c, s)
+                    await run_schedule(s)
             if hm in ("04:00", "16:00") and last_clean != today + hm:
                 last_clean = today + hm
                 cleanup()
@@ -684,7 +717,7 @@ async def scheduler_loop(c):
         await asyncio.sleep(20)
 
 
-async def run_broadcast(c, actor, target, src=None, text=None):
+async def run_broadcast(actor, target, src=None, text=None):
     t = now()
     cond = {"all": "1=1", "premium": f"premium_until>{t}", "free": f"premium_until<={t}"}.get(target, "1=1")
     ids = [r["id"] for r in qa(f"SELECT id FROM users WHERE dead=0 AND banned_until=0 AND {cond}")]
@@ -692,20 +725,24 @@ async def run_broadcast(c, actor, target, src=None, text=None):
     for uid in ids:
         try:
             if src:
-                await c.copy_message(uid, src[0], src[1])
+                await bot.copy_message(uid, src[0], src[1])
             else:
-                await c.send_message(uid, text)
+                await bot.send_message(uid, text)
             ok += 1
-        except FloodWait as e:
-            await asyncio.sleep(int(e.value) + 1)
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(int(e.retry_after) + 1)
             fail += 1
-        except (UserIsBlocked, InputUserDeactivated, PeerIdInvalid):
+        except TelegramForbiddenError:
             ex("UPDATE users SET dead=1 WHERE id=?", (uid,))
+            fail += 1
+        except TelegramBadRequest as e:
+            if any(w in str(e).lower() for w in ("chat not found", "deactivated", "blocked")):
+                ex("UPDATE users SET dead=1 WHERE id=?", (uid,))
             fail += 1
         except Exception:
             fail += 1
         await asyncio.sleep(0.05)
-    await retry(c.send_message, actor, f"📢 <b>ব্রডকাস্ট শেষ</b>\n✅ সফল: {ok}\n❌ ব্যর্থ/ব্লক: {fail}\n👥 মোট টার্গেট: {len(ids)}")
+    await retry(bot.send_message, actor, f"📢 <b>ব্রডকাস্ট শেষ</b>\n✅ সফল: {ok}\n❌ ব্যর্থ/ব্লক: {fail}\n👥 মোট টার্গেট: {len(ids)}")
 
 
 # ───────────────────────── AI (Gemini) ─────────────────────────
@@ -898,54 +935,55 @@ async def ai_unsafe(text):
         return False
 
 
-async def ai_handle(c, m):
+async def ai_handle(m: Message):
     uid = m.from_user.id
     if not module_on("ai") or not gclient:
-        return await m.reply("🤖 AI এখন বন্ধ আছে। ফাইল পেতে লিংক ব্যবহার করুন বা /search লিখুন।")
+        return await m.answer("🤖 AI এখন বন্ধ আছে। ফাইল পেতে লিংক ব্যবহার করুন বা /search লিখুন।")
     if not ai_allowed(uid):
-        return await m.reply("⏳ আজকের ফ্রি AI লিমিট শেষ। রেফার/কুপন দিয়ে প্রিমিয়াম নিন (/me), অথবা কাল আবার চেষ্টা করুন।")
+        return await m.answer("⏳ আজকের ফ্রি AI লিমিট শেষ। রেফার/কুপন দিয়ে প্রিমিয়াম নিন (/me), অথবা কাল আবার চেষ্টা করুন।")
     text = m.text or m.caption or ""
     parts = []
     media = m.voice or m.audio
     try:
         if media:
             if (media.file_size or 0) > 15 * 1024 * 1024:
-                return await m.reply("⚠️ অডিও ১৫MB-এর বেশি হলে AI পড়তে পারে না।")
-            bio = await m.download(in_memory=True)
+                return await m.answer("⚠️ অডিও ১৫MB-এর বেশি হলে AI পড়তে পারে না।")
+            bio = await bot.download(media)
             parts.append(types.Part.from_bytes(data=bio.getvalue(), mime_type=media.mime_type or "audio/ogg"))
             text = text or "এই ভয়েসে কী বলা হয়েছে বুঝে সরাসরি উত্তর দাও/কাজটি করো।"
         elif m.photo:
-            bio = await m.download(in_memory=True)
+            photo = m.photo[-1]
+            bio = await bot.download(photo)
             parts.append(types.Part.from_bytes(data=bio.getvalue(), mime_type="image/jpeg"))
             text = text or "এই ছবিতে কী আছে বর্ণনা করো।"
         elif m.document:
             mt = m.document.mime_type or ""
             if not (mt.startswith(("image/", "text/")) or mt == "application/pdf"):
-                return await m.reply("⚠️ AI শুধু ছবি, PDF, টেক্সট ও ভয়েস পড়তে পারে।")
+                return await m.answer("⚠️ AI শুধু ছবি, PDF, টেক্সট ও ভয়েস পড়তে পারে।")
             if (m.document.file_size or 0) > 15 * 1024 * 1024:
-                return await m.reply("⚠️ ফাইল ১৫MB-এর বেশি হলে AI পড়তে পারে না।")
-            bio = await m.download(in_memory=True)
+                return await m.answer("⚠️ ফাইল ১৫MB-এর বেশি হলে AI পড়তে পারে না।")
+            bio = await bot.download(m.document)
             parts.append(types.Part.from_bytes(data=bio.getvalue(), mime_type=mt))
             text = text or "এই ফাইলের সারাংশ দাও।"
         elif not text:
-            return await m.reply("📝 টেক্সট, ভয়েস, ছবি বা PDF পাঠান।")
+            return await m.answer("📝 টেক্সট, ভয়েস, ছবি বা PDF পাঠান।")
     except Exception as e:
         log.warning("media download: %s", e)
-        return await m.reply("⚠️ ফাইলটি পড়া যায়নি।")
+        return await m.answer("⚠️ ফাইলটি পড়া যায়নি।")
     if S("ai_moderation") == "1" and not is_admin(uid) and m.text and await ai_unsafe(m.text):
-        return await punish(c, m, "আপত্তিকর/স্প্যাম কনটেন্ট (AI শনাক্ত)")
+        return await punish(m, "আপত্তিকর/স্প্যাম কনটেন্ট (AI শনাক্ত)")
     parts.append(types.Part(text=text))
-    await c.send_chat_action(m.chat.id, enums.ChatAction.TYPING)
+    await retry(bot.send_chat_action, m.chat.id, ChatAction.TYPING)
     proposals = []
     ans = await ai_answer(uid, parts, proposals)
     ai_used(uid)
     await send_long(m, md2html(ans))
     for tok, desc in proposals:
-        await m.reply(f"🧾 <b>অনুমোদন দরকার</b>\n{esc(desc)}",
-                      reply_markup=kb([[("✅ কনফার্ম", f"ai:ok:{tok}"), ("❌ বাতিল", f"ai:no:{tok}")]]))
+        await m.answer(f"🧾 <b>অনুমোদন দরকার</b>\n{esc(desc)}",
+                       reply_markup=kb([[("✅ কনফার্ম", f"ai:ok:{tok}"), ("❌ বাতিল", f"ai:no:{tok}")]]))
 
 
-async def execute_action(c, uid, action, a):
+async def execute_action(uid, action, a):
     """AI-প্রস্তাবিত বা প্যানেলের কাজ — পারমিশন আবার চেক করে।"""
     if action in ("ban", "unban"):
         if not has_perm(uid, "ban"):
@@ -970,7 +1008,7 @@ async def execute_action(c, uid, action, a):
     if action == "broadcast":
         if not has_perm(uid, "broadcast"):
             return "❌ অনুমতি নেই।"
-        asyncio.create_task(run_broadcast(c, uid, a.get("target", "all"), text=a["text"]))
+        asyncio.create_task(run_broadcast(uid, a.get("target", "all"), text=a["text"]))
         return "📢 ব্রডকাস্ট শুরু হয়েছে, শেষে রিপোর্ট পাবেন।"
     if action == "delfile":
         f = q1("SELECT * FROM files WHERE code=?", (a["code"],))
@@ -989,8 +1027,8 @@ async def execute_action(c, uid, action, a):
     return "❌ অজানা কাজ।"
 
 
-@app.on_callback_query(filters.regex(r"^ai:"))
-async def ai_confirm_cb(c, cb):
+@dp.callback_query(F.data.startswith("ai:"))
+async def ai_confirm_cb(cb: CallbackQuery):
     _, ans, tok = cb.data.split(":")
     p = PENDING.get(tok)
     if not p or p["uid"] != cb.from_user.id or now() - p["ts"] > 600:
@@ -998,7 +1036,7 @@ async def ai_confirm_cb(c, cb):
     PENDING.pop(tok, None)
     if ans == "no":
         return await edit(cb, "❌ বাতিল করা হয়েছে।")
-    res = await execute_action(c, cb.from_user.id, p["action"], p["args"])
+    res = await execute_action(cb.from_user.id, p["action"], p["args"])
     await edit(cb, res)
 
 
@@ -1008,14 +1046,15 @@ def welcome_rows():
             [("🎟 কুপন ব্যবহার", "u:redeem")]]
 
 
-@app.on_message(filters.private & filters.command("start"))
-async def start_cmd(c, m):
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("start"))
+async def start_cmd(m: Message):
     uid = m.from_user.id
-    arg = m.command[1] if len(m.command) > 1 else ""
+    parts = cmd_parts(m)
+    arg = parts[1] if len(parts) > 1 else ""
     if arg.startswith("f_"):
-        return await gate(c, uid, m.chat.id, arg[2:])
+        return await gate(uid, m.chat.id, arg[2:])
     if arg.startswith("v_"):
-        return await verify_token(c, m, arg[2:])
+        return await verify_token(m, arg[2:])
     if arg.startswith("ref_") and module_on("referral"):
         try:
             rid = int(arg[4:])
@@ -1029,13 +1068,13 @@ async def start_cmd(c, m):
             days = Si("ref_days")
             if days > 0:
                 add_premium(rid, days)
-            await retry(c.send_message, rid, f"🎁 আপনার রেফারে একজন জয়েন করেছে!"
+            await retry(bot.send_message, rid, "🎁 আপনার রেফারে একজন জয়েন করেছে!"
                         + (f" আপনি <b>{days} দিনের</b> প্রিমিয়াম পেয়েছেন।" if days > 0 else ""))
     txt = S("welcome") or (f"👋 <b>স্বাগতম, {esc(m.from_user.first_name)}!</b>\n\n"
                            "📁 ফাইলের লিংকে ক্লিক করলেই আমি ফাইল পাঠিয়ে দেব।\n"
                            "🤖 যেকোনো প্রশ্ন লিখুন বা ভয়েস পাঠান — AI উত্তর দেবে।\n"
                            "🔎 ফাইল খুঁজতে নাম লিখুন বা /search নাম")
-    await m.reply(txt, reply_markup=kb(welcome_rows()))
+    await m.answer(txt, reply_markup=kb(welcome_rows()))
 
 
 def profile_text(uid):
@@ -1050,13 +1089,13 @@ def profile_text(uid):
             f"👤 <b>আমার প্রোফাইল</b>\n🆔 <code>{uid}</code>\n💎 প্রিমিয়াম: {prem}")
 
 
-@app.on_message(filters.private & filters.command("me"))
-async def me_cmd(c, m):
-    await m.reply(profile_text(m.from_user.id))
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("me"))
+async def me_cmd(m: Message):
+    await m.answer(profile_text(m.from_user.id))
 
 
-@app.on_message(filters.private & filters.command("help"))
-async def help_cmd(c, m):
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("help"))
+async def help_cmd(m: Message):
     t = ("ℹ️ <b>সাহায্য</b>\n/start — শুরু\n/me — প্রোফাইল ও রেফার লিংক\n/search নাম — ফাইল খুঁজুন\n"
          "/redeem কোড — কুপন\nযেকোনো প্রশ্ন বা ভয়েস পাঠালে AI উত্তর দেবে।")
     if is_admin(m.from_user.id):
@@ -1064,172 +1103,181 @@ async def help_cmd(c, m):
               "/ban ID [মিনিট] [কারণ] • /unban ID\n/premium ID দিন • /rmpremium ID")
         if is_owner(m.from_user.id):
             t += "\n/addadmin ID • /rmadmin ID • /newcoupon কোড দিন সংখ্যা [মেয়াদ-দিন]"
-    await m.reply(t)
+    await m.answer(t)
 
 
-@app.on_message(filters.private & filters.command("search"))
-async def search_cmd(c, m):
-    qt = " ".join(m.command[1:]).strip()
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("search"))
+async def search_cmd(m: Message):
+    parts = cmd_parts(m)
+    qt = " ".join(parts[1:]).strip()
     if not qt:
-        return await m.reply("ব্যবহার: <code>/search নাম</code>")
+        return await m.answer("ব্যবহার: <code>/search নাম</code>")
     rows = db_search(qt)
     if not rows:
-        return await m.reply("😕 কিছু পাওয়া যায়নি। অন্য শব্দে চেষ্টা করুন।")
-    await m.reply("🔎 <b>ফলাফল:</b>", reply_markup=kb([[("📁 " + r["title"][:40], flink(r["code"]))] for r in rows]))
+        return await m.answer("😕 কিছু পাওয়া যায়নি। অন্য শব্দে চেষ্টা করুন।")
+    await m.answer("🔎 <b>ফলাফল:</b>", reply_markup=kb([[("📁 " + r["title"][:40], flink(r["code"]))] for r in rows]))
 
 
-@app.on_message(filters.private & filters.command("redeem"))
-async def redeem_cmd(c, m):
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("redeem"))
+async def redeem_cmd(m: Message):
     if not module_on("coupon"):
-        return await m.reply("কুপন সিস্টেম এখন বন্ধ।")
-    if len(m.command) < 2:
-        return await m.reply("ব্যবহার: <code>/redeem কোড</code>")
-    await m.reply(redeem(m.from_user.id, m.command[1]))
+        return await m.answer("কুপন সিস্টেম এখন বন্ধ।")
+    parts = cmd_parts(m)
+    if len(parts) < 2:
+        return await m.answer("ব্যবহার: <code>/redeem কোড</code>")
+    await m.answer(redeem(m.from_user.id, parts[1]))
 
 
-@app.on_message(filters.private & filters.command("claim"))
-async def claim_cmd(c, m):
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("claim"))
+async def claim_cmd(m: Message):
     if owner_id():
-        return await m.reply("Owner আগেই সেট করা আছে।")
-    if OWNER_PASSCODE and len(m.command) > 1 and m.command[1] == OWNER_PASSCODE:
+        return await m.answer("Owner আগেই সেট করা আছে।")
+    parts = cmd_parts(m)
+    if OWNER_PASSCODE and len(parts) > 1 and parts[1] == OWNER_PASSCODE:
         setS("owner_id", m.from_user.id)
         await retry(m.delete)
-        return await c.send_message(m.chat.id, "👑 আপনি এখন বটের Owner! /panel লিখুন।")
-    await m.reply("❌ পাসকোড ভুল।")
+        return await bot.send_message(m.chat.id, "👑 আপনি এখন বটের Owner! /panel লিখুন।")
+    await m.answer("❌ পাসকোড ভুল।")
 
 
-@app.on_callback_query(filters.regex(r"^u:"))
-async def user_cb(c, cb):
+@dp.callback_query(F.data.startswith("u:"))
+async def user_cb(cb: CallbackQuery):
     a = cb.data.split(":")[1]
     uid = cb.from_user.id
     if a == "me":
-        await cb.message.reply(profile_text(uid))
+        await cb.message.answer(profile_text(uid))
     elif a == "ai":
-        await cb.message.reply("🤖 যেকোনো প্রশ্ন লিখুন, ভয়েস/ছবি/PDF পাঠান — আমি উত্তর দেব।")
+        await cb.message.answer("🤖 যেকোনো প্রশ্ন লিখুন, ভয়েস/ছবি/PDF পাঠান — আমি উত্তর দেব।")
     elif a == "redeem":
         if not module_on("coupon"):
             return await cb.answer("কুপন সিস্টেম বন্ধ।", show_alert=True)
         STATE[uid] = {"act": "redeem"}
-        await cb.message.reply("🎟 কুপন কোড পাঠান (বাতিল: /cancel)")
+        await cb.message.answer("🎟 কুপন কোড পাঠান (বাতিল: /cancel)")
     await cb.answer()
 
 
-@app.on_callback_query(filters.regex(r"^try:"))
-async def try_cb(c, cb):
+@dp.callback_query(F.data.startswith("try:"))
+async def try_cb(cb: CallbackQuery):
     code = cb.data.split(":", 1)[1]
     await retry(cb.message.delete)
-    await gate(c, cb.from_user.id, cb.message.chat.id, code)
+    await gate(cb.from_user.id, cb.message.chat.id, code)
     await cb.answer()
 
 
-@app.on_chat_join_request()
-async def join_req(c, r):
+@dp.chat_join_request()
+async def join_req(r: ChatJoinRequest):
     ex("INSERT OR REPLACE INTO join_requests(chat_id,user_id,ts) VALUES(?,?,?)", (r.chat.id, r.from_user.id, now()))
 
 
-@app.on_message(filters.private & filters.command("cancel"))
-async def cancel_cmd(c, m):
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("cancel"))
+async def cancel_cmd(m: Message):
     STATE.pop(m.from_user.id, None)
     BATCH.pop(m.from_user.id, None)
-    await m.reply("✅ বাতিল।")
+    await m.answer("✅ বাতিল।")
 
 
 # ───────────────────────── ADMIN QUICK COMMANDS ─────────────────────────
-def _need(m, perm):
+def _need(m: Message, perm: str):
     return is_admin(m.from_user.id) and has_perm(m.from_user.id, perm)
 
 
-@app.on_message(filters.private & filters.command(["ban", "unban"]))
-async def ban_cmd(c, m):
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("ban", "unban"))
+async def ban_cmd(m: Message):
     if not _need(m, "ban"):
         return
+    parts = cmd_parts(m)
     try:
-        t = int(m.command[1])
+        t = int(parts[1])
     except Exception:
-        return await m.reply("ব্যবহার: <code>/ban ID [মিনিট] [কারণ]</code> বা <code>/unban ID</code>")
-    if m.command[0] == "unban":
-        return await m.reply(await execute_action(c, m.from_user.id, "unban", {"user_id": t}))
-    mins = int(m.command[2]) if len(m.command) > 2 and m.command[2].isdigit() else Si("ban_minutes")
-    reason = " ".join(m.command[3:]) or "অ্যাডমিন কর্তৃক ব্যান"
-    await m.reply(await execute_action(c, m.from_user.id, "ban", {"user_id": t, "minutes": mins, "reason": reason}))
+        return await m.answer("ব্যবহার: <code>/ban ID [মিনিট] [কারণ]</code> বা <code>/unban ID</code>")
+    if parts[0] == "unban":
+        return await m.answer(await execute_action(m.from_user.id, "unban", {"user_id": t}))
+    mins = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else Si("ban_minutes")
+    reason = " ".join(parts[3:]) or "অ্যাডমিন কর্তৃক ব্যান"
+    await m.answer(await execute_action(m.from_user.id, "ban", {"user_id": t, "minutes": mins, "reason": reason}))
 
 
-@app.on_message(filters.private & filters.command(["premium", "rmpremium"]))
-async def prem_cmd(c, m):
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("premium", "rmpremium"))
+async def prem_cmd(m: Message):
     if not _need(m, "premium"):
         return
+    parts = cmd_parts(m)
     try:
-        t = int(m.command[1])
-        if m.command[0] == "rmpremium":
-            return await m.reply(await execute_action(c, m.from_user.id, "prem_rm", {"user_id": t}))
-        d = int(m.command[2])
+        t = int(parts[1])
+        if parts[0] == "rmpremium":
+            return await m.answer(await execute_action(m.from_user.id, "prem_rm", {"user_id": t}))
+        d = int(parts[2])
     except Exception:
-        return await m.reply("ব্যবহার: <code>/premium ID দিন</code> বা <code>/rmpremium ID</code>")
-    await m.reply(await execute_action(c, m.from_user.id, "prem_add", {"user_id": t, "days": d}))
-    await retry(c.send_message, t, f"💎 আপনাকে {d} দিনের প্রিমিয়াম দেওয়া হয়েছে!")
+        return await m.answer("ব্যবহার: <code>/premium ID দিন</code> বা <code>/rmpremium ID</code>")
+    await m.answer(await execute_action(m.from_user.id, "prem_add", {"user_id": t, "days": d}))
+    await retry(bot.send_message, t, f"💎 আপনাকে {d} দিনের প্রিমিয়াম দেওয়া হয়েছে!")
 
 
-@app.on_message(filters.private & filters.command(["addadmin", "rmadmin"]))
-async def admin_cmd(c, m):
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("addadmin", "rmadmin"))
+async def admin_cmd(m: Message):
     if not is_owner(m.from_user.id):
         return
+    parts = cmd_parts(m)
     try:
-        t = int(m.command[1])
+        t = int(parts[1])
     except Exception:
-        return await m.reply("ব্যবহার: <code>/addadmin ID</code> বা <code>/rmadmin ID</code>")
-    if m.command[0] == "addadmin":
+        return await m.answer("ব্যবহার: <code>/addadmin ID</code> বা <code>/rmadmin ID</code>")
+    if parts[0] == "addadmin":
         ex("INSERT OR IGNORE INTO admins(id,added_by,ts) VALUES(?,?,?)", (t, m.from_user.id, now()))
         ensure_user(t)
-        await m.reply(f"✅ {t} এখন অ্যাডমিন। প্যানেলে /panel → অ্যাডমিন থেকে পারমিশন ঠিক করুন।")
-        await retry(c.send_message, t, "🛡 আপনাকে বটের অ্যাডমিন করা হয়েছে। /panel লিখুন।")
+        await m.answer(f"✅ {t} এখন অ্যাডমিন। প্যানেলে /panel → অ্যাডমিন থেকে পারমিশন ঠিক করুন।")
+        await retry(bot.send_message, t, "🛡 আপনাকে বটের অ্যাডমিন করা হয়েছে। /panel লিখুন।")
     else:
         ex("DELETE FROM admins WHERE id=?", (t,))
-        await m.reply(f"✅ {t} আর অ্যাডমিন নয়।")
+        await m.answer(f"✅ {t} আর অ্যাডমিন নয়।")
 
 
-@app.on_message(filters.private & filters.command("newcoupon"))
-async def newcoupon_cmd(c, m):
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("newcoupon"))
+async def newcoupon_cmd(m: Message):
     if not is_owner(m.from_user.id):
         return
+    parts = cmd_parts(m)
     try:
-        code = m.command[1].upper()
-        days, uses = int(m.command[2]), int(m.command[3])
-        exp = now() + int(m.command[4]) * 86400 if len(m.command) > 4 else 0
+        code = parts[1].upper()
+        days, uses = int(parts[2]), int(parts[3])
+        exp = now() + int(parts[4]) * 86400 if len(parts) > 4 else 0
     except Exception:
-        return await m.reply("ব্যবহার: <code>/newcoupon কোড দিন ব্যবহার-সংখ্যা [মেয়াদ-দিন]</code>")
+        return await m.answer("ব্যবহার: <code>/newcoupon কোড দিন ব্যবহার-সংখ্যা [মেয়াদ-দিন]</code>")
     ex("INSERT OR REPLACE INTO coupons(code,days,max_uses,used,expires) VALUES(?,?,?,0,?)", (code, days, uses, exp))
-    await m.reply(f"✅ কুপন <code>{esc(code)}</code> — {days} দিন, {uses} বার।")
+    await m.answer(f"✅ কুপন <code>{esc(code)}</code> — {days} দিন, {uses} বার।")
 
 
 # ───────────────────────── UPLOAD (batch / single) ─────────────────────────
-def media_info(m):
+def media_info(m: Message):
     for attr in ("document", "video", "audio", "photo", "animation", "video_note", "sticker", "voice"):
         o = getattr(m, attr, None)
         if o:
+            if attr == "photo":
+                o = o[-1]
             return attr, o.file_id, getattr(o, "file_name", None) or "", getattr(o, "file_size", 0) or 0
     return None
 
 
-@app.on_message(filters.private & filters.command("batch"))
-async def batch_cmd(c, m):
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("batch"))
+async def batch_cmd(m: Message):
     if not _need(m, "upload"):
         return
     BATCH[m.from_user.id] = []
-    await m.reply("📦 <b>ব্যাচ মোড চালু।</b> একটার পর একটা ফাইল/ভিডিও/ছবি পাঠান। শেষ হলে /done, বাতিল /cancel")
+    await m.answer("📦 <b>ব্যাচ মোড চালু।</b> একটার পর একটা ফাইল/ভিডিও/ছবি পাঠান। শেষ হলে /done, বাতিল /cancel")
 
 
-@app.on_message(filters.private & filters.command("done"))
-async def done_cmd(c, m):
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("done"))
+async def done_cmd(m: Message):
     uid = m.from_user.id
     if not _need(m, "upload"):
         return
     items = BATCH.pop(uid, None)
     if not items:
-        return await m.reply("⚠️ ব্যাচে কোনো ফাইল নেই।")
-    await finalize_upload(c, m, uid, items)
+        return await m.answer("⚠️ ব্যাচে কোনো ফাইল নেই।")
+    await finalize_upload(m, uid, items)
 
 
-async def finalize_upload(c, m, uid, items):
+async def finalize_upload(m: Message, uid, items):
     code = rand_code()
     base = items[0]["fname"] or re.sub(r"<[^>]+>", "", items[0]["caption"])[:60] or items[0]["ftype"]
     title, tags = await ai_title(base, items[0]["caption"])
@@ -1238,44 +1286,42 @@ async def finalize_upload(c, m, uid, items):
         ex("INSERT INTO items(code,file_id,ftype,fname,size,caption) VALUES(?,?,?,?,?,?)",
            (code, it["file_id"], it["ftype"], it["fname"], it["size"], it["caption"]))
     link = flink(code)
-    await m.reply(f"✅ <b>আপলোড সম্পন্ন</b> ({len(items)}টি ফাইল)\n📝 {esc(title)}\n🏷 {esc(tags)}\n\n🔗 <code>{link}</code>",
-                  reply_markup=kb([[("📤 শেয়ার", f"https://t.me/share/url?url={link}")],
-                                   [("🗑 ডিলিট", f"p:fd:{code}")]]))
+    await m.answer(f"✅ <b>আপলোড সম্পন্ন</b> ({len(items)}টি ফাইল)\n📝 {esc(title)}\n🏷 {esc(tags)}\n\n🔗 <code>{link}</code>",
+                   reply_markup=kb([[("📤 শেয়ার", f"https://t.me/share/url?url={link}")],
+                                    [("🗑 ডিলিট", f"p:fd:{code}")]]))
 
 
-async def handle_upload(c, m):
+async def handle_upload(m: Message):
     uid = m.from_user.id
     info = media_info(m)
     if not info:
         return False
     ftype, fid, fname, size = info
     if size > MAX_FILE_MB * 1024 * 1024:
-        await m.reply(f"❌ ফাইল {MAX_FILE_MB}MB-এর বেশি।")
+        await m.answer(f"❌ ফাইল {MAX_FILE_MB}MB-এর বেশি।")
         return True
-    cap = ""
-    if m.caption:
-        cap = getattr(m.caption, "html", None) or str(m.caption)
+    cap = m.html_text if m.caption else ""
     item = dict(file_id=fid, ftype=ftype, fname=fname, size=size, caption=cap)
     if uid in BATCH:
         BATCH[uid].append(item)
-        await m.reply(f"➕ {len(BATCH[uid])}টি যোগ হয়েছে। শেষ হলে /done")
+        await m.answer(f"➕ {len(BATCH[uid])}টি যোগ হয়েছে। শেষ হলে /done")
     else:
-        await finalize_upload(c, m, uid, [item])
+        await finalize_upload(m, uid, [item])
     return True
 
 
 # ───────────────────────── CHANNELS ─────────────────────────
-async def make_invite(c, chat_id, req):
-    inv = await c.create_chat_invite_link(chat_id, creates_join_request=bool(req))
+async def make_invite(chat_id, req):
+    inv = await bot.create_chat_invite_link(chat_id, creates_join_request=bool(req))
     return inv.invite_link
 
 
-async def add_channel(c, uid, ref):
-    chat = await c.get_chat(ref)
-    me_m = await c.get_chat_member(chat.id, "me")
-    if me_m.status not in (enums.ChatMemberStatus.ADMINISTRATOR, enums.ChatMemberStatus.OWNER):
+async def add_channel(uid, ref):
+    chat = await bot.get_chat(ref)
+    me_m = await bot.get_chat_member(chat.id, bot.id)
+    if me_m.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
         raise ValueError("বটকে আগে ওই চ্যানেলে অ্যাডমিন বানান (invite link তৈরির অনুমতিসহ)।")
-    link = ("https://t.me/" + chat.username) if chat.username else await make_invite(c, chat.id, False)
+    link = ("https://t.me/" + chat.username) if chat.username else await make_invite(chat.id, False)
     owner_key = owner_id() if is_owner(uid) else uid
     return ex("INSERT OR REPLACE INTO channels(chat_id,title,link,admin_id) VALUES(?,?,?,?)",
               (chat.id, chat.title or str(chat.id), link, owner_key)), chat.title
@@ -1313,21 +1359,22 @@ def home_rows(uid):
 BACK = [("⬅️ ফিরুন", "p:home")]
 
 
-@app.on_message(filters.private & filters.command(["panel", "admin"]))
-async def panel_cmd(c, m):
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("panel", "admin"))
+async def panel_cmd(m: Message):
     if not is_admin(m.from_user.id):
         return
     STATE.pop(m.from_user.id, None)
-    await m.reply("🛠 <b>অ্যাডমিন প্যানেল</b>\n\n💡 AI-কে সাধারণ ভাষায় কাজ বলতেও পারেন (যেমন: “আজ কত ইউজার জয়েন করল?”)।",
-                  reply_markup=kb(home_rows(m.from_user.id)))
+    await m.answer("🛠 <b>অ্যাডমিন প্যানেল</b>\n\n💡 AI-কে সাধারণ ভাষায় কাজ বলতেও পারেন (যেমন: “আজ কত ইউজার জয়েন করল?”)।",
+                   reply_markup=kb(home_rows(m.from_user.id)))
 
 
-@app.on_callback_query(filters.regex(r"^p:"))
-async def panel_cb(c, cb):
+@dp.callback_query(F.data.startswith("p:"))
+async def panel_cb(cb: CallbackQuery, override_data: str | None = None):
     uid = cb.from_user.id
     if not is_admin(uid):
         return await cb.answer("❌ অনুমতি নেই", show_alert=True)
-    p = cb.data.split(":")[1:]
+    data = override_data or cb.data
+    p = data.split(":")[1:]
     act = p[0]
     own = is_owner(uid)
 
@@ -1368,7 +1415,7 @@ async def panel_cb(c, cb):
         return await edit(cb, f"🗑 <b>{esc(f['title'])}</b> ডিলিট করবেন?\n<code>{flink(p[1])}</code>",
                           [[("✅ হ্যাঁ", f"p:fdy:{p[1]}"), ("❌ না", "p:fl:0")]])
     if act == "fdy":
-        res = await execute_action(c, uid, "delfile", {"code": p[1]})
+        res = await execute_action(uid, "delfile", {"code": p[1]})
         return await edit(cb, res, [[("📁 ফাইল", "p:fl:0")], BACK])
 
     # ── ব্রডকাস্ট ──
@@ -1384,7 +1431,7 @@ async def panel_cb(c, cb):
         st = STATE.pop(uid, None)
         if not st or st.get("act") != "bc_ok":
             return await cb.answer("মেয়াদ শেষ", show_alert=True)
-        asyncio.create_task(run_broadcast(c, uid, st["target"], src=st["src"]))
+        asyncio.create_task(run_broadcast(uid, st["target"], src=st["src"]))
         return await edit(cb, "📢 ব্রডকাস্ট শুরু হয়েছে। শেষে রিপোর্ট পাবেন।", [BACK])
 
     # ── ইউজার ──
@@ -1438,10 +1485,10 @@ async def panel_cb(c, cb):
         if act == "ct":
             col = {"a": "is_active", "f": "is_force", "p": "is_post", "r": "is_req"}[p[2]]
             ex(f"UPDATE channels SET {col}=1-{col} WHERE id=?", (ch["id"],))
-            if col == "is_req" and not (await c.get_chat(ch["chat_id"])).username:
+            if col == "is_req" and not (await bot.get_chat(ch["chat_id"])).username:
                 try:
                     new = 1 - ch["is_req"]
-                    ex("UPDATE channels SET link=? WHERE id=?", (await make_invite(c, ch["chat_id"], new), ch["id"]))
+                    ex("UPDATE channels SET link=? WHERE id=?", (await make_invite(ch["chat_id"], new), ch["id"]))
                 except Exception as e:
                     await cb.answer("লিংক বানানো যায়নি: " + str(e)[:100], show_alert=True)
             ch = q1("SELECT * FROM channels WHERE id=?", (ch["id"],))
@@ -1492,8 +1539,7 @@ async def panel_cb(c, cb):
                 ex("UPDATE schedules SET enabled=1-enabled WHERE id=?", (s["id"],))
             else:
                 ex("DELETE FROM schedules WHERE id=?", (s["id"],))
-        cb.data = "p:ap"
-        return await panel_cb(c, cb)
+        return await panel_cb(cb, override_data="p:ap")
 
     # ── ওনার-অনলি ──
     if act in ("cp", "cpn", "cpd", "adm", "ada", "ad", "adp", "adr", "set", "sv", "st", "mod", "mt") and not own:
@@ -1508,8 +1554,7 @@ async def panel_cb(c, cb):
         return await edit(cb, "✍️ পাঠান: <code>কোড দিন ব্যবহার-সংখ্যা [মেয়াদ-দিন]</code>\nউদাহরণ: <code>WELCOME 3 100 30</code>")
     if act == "cpd":
         ex("DELETE FROM coupons WHERE code=?", (p[1],))
-        cb.data = "p:cp"
-        return await panel_cb(c, cb)
+        return await panel_cb(cb, override_data="p:cp")
     if act == "adm":
         rows = qa("SELECT * FROM admins")
         btn = []
@@ -1528,8 +1573,7 @@ async def panel_cb(c, cb):
             return await cb.answer("অ্যাডমিন নেই", show_alert=True)
         if act == "adr":
             ex("DELETE FROM admins WHERE id=?", (aid,))
-            cb.data = "p:adm"
-            return await panel_cb(c, cb)
+            return await panel_cb(cb, override_data="p:adm")
         perms = set(filter(None, (r["perms"] or "").split(",")))
         if act == "adp":
             perms ^= {p[2]}
@@ -1539,7 +1583,7 @@ async def panel_cb(c, cb):
         btn.append([("⬅️ ফিরুন", "p:adm")])
         return await edit(cb, f"🛡 <b>অ্যাডমিন {aid}</b>\nপারমিশন:", btn)
     if act == "ua2":
-        res = await execute_action(c, uid, "ban", {"user_id": int(p[1]), "minutes": 0, "reason": "ওনার কর্তৃক ব্যান"})
+        res = await execute_action(uid, "ban", {"user_id": int(p[1]), "minutes": 0, "reason": "ওনার কর্তৃক ব্যান"})
         return await edit(cb, res, [[("⬅️ ফিরুন", "p:adm")]])
     if act == "set":
         lines = []
@@ -1562,93 +1606,95 @@ async def panel_cb(c, cb):
     if act == "st":
         k = p[1]
         setS(k, "0" if S(k) == "1" else "1")
-        cb.data = "p:set"
-        return await panel_cb(c, cb)
+        return await panel_cb(cb, override_data="p:set")
     if act == "mod":
         btn = [[(("🟢 " if module_on(k) else "🔴 ") + v, f"p:mt:{k}")] for k, v in MODULES.items()] + [BACK]
         return await edit(cb, "🧩 <b>মডিউল</b>\nচাপলে অন/অফ হবে।", btn)
     if act == "mt":
         setS("mod_" + p[1], "0" if module_on(p[1]) else "1")
-        cb.data = "p:mod"
-        return await panel_cb(c, cb)
+        return await panel_cb(cb, override_data="p:mod")
     await cb.answer()
 
 
 # ───────────────────────── STATE INPUT HANDLER ─────────────────────────
-async def handle_state(c, m):
+async def handle_state(m: Message, override_text: str | None = None):
     uid = m.from_user.id
     st = STATE.get(uid)
     act = st["act"]
-    text = (m.text or "").strip()
+    text = (override_text if override_text is not None else (m.text or "")).strip()
 
     if act == "redeem":
         STATE.pop(uid)
-        await m.reply(redeem(uid, text) if text else "❌ কোড পাঠান।")
+        await m.answer(redeem(uid, text) if text else "❌ কোড পাঠান।")
         return True
     if not is_admin(uid):
         STATE.pop(uid, None)
         return False
 
     if act == "bc":
-        STATE[uid] = {"act": "bc_ok", "target": st["target"], "src": (m.chat.id, m.id)}
+        STATE[uid] = {"act": "bc_ok", "target": st["target"], "src": (m.chat.id, m.message_id)}
         n = q1("SELECT COUNT(*) c FROM users WHERE dead=0 AND banned_until=0")["c"]
-        await m.reply(f"👆 এই মেসেজটি <b>{st['target']}</b> টার্গেটে (সর্বোচ্চ ~{n} জন) পাঠাবেন?",
-                      reply_markup=kb([[("✅ পাঠান", "p:bcgo"), ("❌ বাতিল", "p:home")]]))
+        await m.answer(f"👆 এই মেসেজটি <b>{st['target']}</b> টার্গেটে (সর্বোচ্চ ~{n} জন) পাঠাবেন?",
+                       reply_markup=kb([[("✅ পাঠান", "p:bcgo"), ("❌ বাতিল", "p:home")]]))
         return True
     if act in ("ban", "unban", "prem_add", "prem_rm", "uinfo"):
         parts = text.split(maxsplit=2)
         try:
             t = int(parts[0])
         except Exception:
-            await m.reply("❌ সঠিক ID দিন। বাতিল: /cancel")
+            await m.answer("❌ সঠিক ID দিন। বাতিল: /cancel")
             return True
         STATE.pop(uid)
         if act == "uinfo":
-            await m.reply(user_info_text(t))
+            await m.answer(user_info_text(t))
         elif act == "ban":
             mins = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else Si("ban_minutes")
-            await m.reply(await execute_action(c, uid, "ban", {"user_id": t, "minutes": mins,
-                                                               "reason": parts[2] if len(parts) > 2 else "অ্যাডমিন কর্তৃক ব্যান"}))
+            await m.answer(await execute_action(uid, "ban", {"user_id": t, "minutes": mins,
+                                                             "reason": parts[2] if len(parts) > 2 else "অ্যাডমিন কর্তৃক ব্যান"}))
         elif act == "unban":
-            await m.reply(await execute_action(c, uid, "unban", {"user_id": t}))
+            await m.answer(await execute_action(uid, "unban", {"user_id": t}))
         elif act == "prem_add":
             d = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
             if d <= 0:
-                return await m.reply("❌ দিন সংখ্যা দিন। যেমন: <code>123456 30</code>") and True
-            await m.reply(await execute_action(c, uid, "prem_add", {"user_id": t, "days": d}))
-            await retry(c.send_message, t, f"💎 আপনাকে {d} দিনের প্রিমিয়াম দেওয়া হয়েছে!")
+                await m.answer("❌ দিন সংখ্যা দিন। যেমন: <code>123456 30</code>")
+                return True
+            await m.answer(await execute_action(uid, "prem_add", {"user_id": t, "days": d}))
+            await retry(bot.send_message, t, f"💎 আপনাকে {d} দিনের প্রিমিয়াম দেওয়া হয়েছে!")
         else:
-            await m.reply(await execute_action(c, uid, "prem_rm", {"user_id": t}))
+            await m.answer(await execute_action(uid, "prem_rm", {"user_id": t}))
         return True
     if act == "addch":
         ref = None
-        fc = getattr(m, "forward_from_chat", None) or getattr(getattr(m, "forward_origin", None), "chat", None)
+        fo = m.forward_origin
+        fc = getattr(fo, "chat", None) or getattr(fo, "sender_chat", None) or getattr(m, "forward_from_chat", None)
         if fc:
             ref = fc.id
         elif text:
             ref = int(text) if re.fullmatch(r"-?\d+", text) else text
         if ref is None:
-            await m.reply("❌ @username/ID পাঠান বা চ্যানেল থেকে ফরওয়ার্ড করুন।")
+            await m.answer("❌ @username/ID পাঠান বা চ্যানেল থেকে ফরওয়ার্ড করুন।")
             return True
         STATE.pop(uid)
         try:
-            rid, title = await add_channel(c, uid, ref)
-            await m.reply(f"✅ <b>{esc(title)}</b> যোগ হয়েছে।", reply_markup=kb([[("⚙️ সেটিং", f"p:cd:{rid}")], [("📡 চ্যানেল", "p:ch")]]))
+            rid, title = await add_channel(uid, ref)
+            await m.answer(f"✅ <b>{esc(title)}</b> যোগ হয়েছে।",
+                           reply_markup=kb([[("⚙️ সেটিং", f"p:cd:{rid}")], [("📡 চ্যানেল", "p:ch")]]))
         except Exception as e:
-            await m.reply(f"❌ যোগ করা যায়নি: {esc(str(e)[:200])}")
+            await m.answer(f"❌ যোগ করা যায়নি: {esc(str(e)[:200])}")
         return True
     if act == "addadmin":
-        fu = getattr(m, "forward_from", None)
+        fo = m.forward_origin
+        fu = getattr(fo, "sender_user", None) or getattr(m, "forward_from", None)
         try:
             t = fu.id if fu else int(text)
         except Exception:
-            await m.reply("❌ সঠিক ID দিন বা মেসেজ ফরওয়ার্ড করুন।")
+            await m.answer("❌ সঠিক ID দিন বা মেসেজ ফরওয়ার্ড করুন।")
             return True
         STATE.pop(uid)
         ex("INSERT OR IGNORE INTO admins(id,added_by,ts) VALUES(?,?,?)", (t, uid, now()))
         ensure_user(t)
-        await m.reply(f"✅ {t} এখন অ্যাডমিন।", reply_markup=kb([[("🛡 পারমিশন ঠিক করুন", f"p:ad:{t}")]]))
-        await retry(c.send_message, t, "🛡 আপনাকে বটের অ্যাডমিন করা হয়েছে। /panel লিখুন।")
+        await m.answer(f"✅ {t} এখন অ্যাডমিন।", reply_markup=kb([[("🛡 পারমিশন ঠিক করুন", f"p:ad:{t}")]]))
+        await retry(bot.send_message, t, "🛡 আপনাকে বটের অ্যাডমিন করা হয়েছে। /panel লিখুন।")
         return True
     if act == "newcoupon":
         try:
@@ -1656,90 +1702,94 @@ async def handle_state(c, m):
             code, days, uses = ps[0].upper(), int(ps[1]), int(ps[2])
             exp = now() + int(ps[3]) * 86400 if len(ps) > 3 else 0
         except Exception:
-            await m.reply("❌ ফরম্যাট: <code>কোড দিন ব্যবহার-সংখ্যা [মেয়াদ-দিন]</code>")
+            await m.answer("❌ ফরম্যাট: <code>কোড দিন ব্যবহার-সংখ্যা [মেয়াদ-দিন]</code>")
             return True
         STATE.pop(uid)
         ex("INSERT OR REPLACE INTO coupons(code,days,max_uses,used,expires) VALUES(?,?,?,0,?)", (code, days, uses, exp))
-        await m.reply(f"✅ কুপন <code>{esc(code)}</code> তৈরি।", reply_markup=kb([[("🎟 কুপন", "p:cp")]]))
+        await m.answer(f"✅ কুপন <code>{esc(code)}</code> তৈরি।", reply_markup=kb([[("🎟 কুপন", "p:cp")]]))
         return True
     if act == "setval":
         k = st["key"]
         val = "" if text == "-" else text
         if SETTING_INFO[k][1] == "num" and not re.fullmatch(r"\d+", val or "x"):
-            await m.reply("❌ সংখ্যা দিন।")
+            await m.answer("❌ সংখ্যা দিন।")
             return True
         STATE.pop(uid)
         setS(k, val)
-        await m.reply("✅ সেভ হয়েছে।", reply_markup=kb([[("⚙️ সেটিংস", "p:set")]]))
+        await m.answer("✅ সেভ হয়েছে।", reply_markup=kb([[("⚙️ সেটিংস", "p:set")]]))
         return True
     if act == "ap_time":
         mt = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", text)
         if not mt:
-            await m.reply("❌ সময় ঠিক নয়। যেমন: <code>18:30</code>")
+            await m.answer("❌ সময় ঠিক নয়। যেমন: <code>18:30</code>")
             return True
         STATE[uid] = {"act": "ap_rep", "ch": st["ch"], "hhmm": f"{int(mt.group(1)):02d}:{mt.group(2)}"}
-        await m.reply("🔁 কতবার পোস্ট হবে?", reply_markup=kb([[("📆 প্রতিদিন", "p:aprep:d"), ("1️⃣ একবার", "p:aprep:o")]]))
+        await m.answer("🔁 কতবার পোস্ট হবে?", reply_markup=kb([[("📆 প্রতিদিন", "p:aprep:d"), ("1️⃣ একবার", "p:aprep:o")]]))
         return True
     if act == "ap_content":
-        STATE[uid] = {**st, "act": "ap_code", "src": (m.chat.id, m.id)}
-        await m.reply("📎 পোস্টের নিচে “ফাইল নিন” বাটন চান? ফাইল-লিংকের কোড (লিংকের <code>f_</code> এর পরের অংশ) পাঠান, নয়তো /skip")
+        STATE[uid] = {**st, "act": "ap_code", "src": (m.chat.id, m.message_id)}
+        await m.answer("📎 পোস্টের নিচে “ফাইল নিন” বাটন চান? ফাইল-লিংকের কোড (লিংকের <code>f_</code> এর পরের অংশ) পাঠান, নয়তো /skip")
         return True
     if act == "ap_code":
         code = None
         if text and text != "/skip":
             code = text.split("f_")[-1].strip()
             if not q1("SELECT 1 FROM files WHERE code=?", (code,)):
-                await m.reply("❌ এই কোডের ফাইল নেই। আবার দিন বা /skip")
+                await m.answer("❌ এই কোডের ফাইল নেই। আবার দিন বা /skip")
                 return True
         STATE.pop(uid)
         ex("INSERT INTO schedules(admin_id,ch_row,hhmm,rep,src_chat,src_msg,code) VALUES(?,?,?,?,?,?,?)",
            (uid, st["ch"], st["hhmm"], st["rep"], st["src"][0], st["src"][1], code))
-        await m.reply(f"✅ অটো-পোস্ট সেট হয়েছে: <b>{st['hhmm']}</b> ({'প্রতিদিন' if st['rep'] else 'একবার'})।\n"
-                      "⚠️ এই চ্যানেল অফ করলে পোস্ট যাবে না। বটের চ্যাটে মূল পোস্ট মেসেজটি ডিলিট করবেন না।",
-                      reply_markup=kb([[("⏰ অটো-পোস্ট", "p:ap")]]))
+        await m.answer(f"✅ অটো-পোস্ট সেট হয়েছে: <b>{st['hhmm']}</b> ({'প্রতিদিন' if st['rep'] else 'একবার'})।\n"
+                       "⚠️ এই চ্যানেল অফ করলে পোস্ট যাবে না। বটের চ্যাটে মূল পোস্ট মেসেজটি ডিলিট করবেন না।",
+                       reply_markup=kb([[("⏰ অটো-পোস্ট", "p:ap")]]))
         return True
     return False
 
 
-@app.on_message(filters.private & filters.command("skip"))
-async def skip_cmd(c, m):
+@dp.message(F.chat.type == ChatType.PRIVATE, Command("skip"))
+async def skip_cmd(m: Message):
     uid = m.from_user.id
     st = STATE.get(uid)
     if st and st["act"] == "ap_code":
-        m.text = "/skip"
-        await handle_state(c, m)
+        await handle_state(m, override_text="/skip")
 
 
 # ───────────────────────── GENERIC (upload / AI) ─────────────────────────
-@app.on_message(filters.private & ~filters.service)
-async def generic(c, m):
+@dp.message(F.chat.type == ChatType.PRIVATE)
+async def generic(m: Message):
     if not m.from_user:
         return
     uid = m.from_user.id
     if m.text and m.text.startswith("/"):
         return
-    if uid in STATE and await handle_state(c, m):
+    if uid in STATE and await handle_state(m):
         return
     if is_admin(uid) and has_perm(uid, "upload") and not m.voice and media_info(m):
-        return await handle_upload(c, m)
-    await ai_handle(c, m)
+        return await handle_upload(m)
+    if not (m.text or m.caption or media_info(m)):
+        return  # সার্ভিস মেসেজ এড়িয়ে যান
+    await ai_handle(m)
 
 
 # ───────────────────────── MAIN ─────────────────────────
 async def main():
     global ME
-    await app.start()
-    ME = await app.get_me()
+    ME = await bot.get_me()
     log.info("✅ Bot started as @%s", ME.username)
     if not owner_id():
         log.warning("⚠️ OWNER_ID সেট নেই! OWNER_ID দিন অথবা OWNER_PASSCODE সেট করে বটে /claim <passcode> লিখুন।")
     if not gclient:
         log.warning("⚠️ Gemini AI বন্ধ (GEMINI_API_KEY নেই বা google-genai ইনস্টল হয়নি)।")
-    asyncio.create_task(delete_loop(app))
-    asyncio.create_task(scheduler_loop(app))
-    await idle()
-    await app.stop()
+    del_task = asyncio.create_task(delete_loop())
+    sch_task = asyncio.create_task(scheduler_loop())
+    try:
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        del_task.cancel()
+        sch_task.cancel()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
-    loop.run_until_complete(main())
+    asyncio.run(main())
