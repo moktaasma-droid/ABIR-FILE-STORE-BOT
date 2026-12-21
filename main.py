@@ -43,7 +43,7 @@ except Exception:  # google-genai ইনস্টল না থাকলে AI �
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")                  # @BotFather থেকে
 OWNER_ID = int(os.getenv("OWNER_ID", "8761913984") or 0)  # আপনার Telegram numeric ID (@userinfobot থেকে)
 OWNER_PASSCODE = os.getenv("OWNER_PASSCODE", "")        # OWNER_ID না দিলে বটে /claim <passcode> দিয়ে owner হওয়া যাবে
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")        # Google AI Studio থেকে
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "AQ.Ab8RN6Ijq6BnRIOzEpCG0lNEngNFV3oAI1se8N1KWhaMZnAvEg")        # Google AI Studio থেকে
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 TIMEZONE = os.getenv("TIMEZONE", "Asia/Dhaka")
 DB_PATH = os.getenv("DB_PATH", "bot_data.db")
